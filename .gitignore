@@ -1,0 +1,15 @@
+# Never commit backups or personal data
+*.json
+!manifest.webmanifest
+*.afkari
+*.abak
+backups/
+tests/
+*.jpg
+*.jpeg
+*.png.bak
+*.heic
+*.m4a
+*.webm
+*.mp4
+node_modules/
