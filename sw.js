@@ -289,3 +289,4 @@ async function handleAsset(req) {
   // Offline and not cached: still a real Response, never null.
   return new Response('', { status: 504, statusText: 'Offline' });
 }
+
