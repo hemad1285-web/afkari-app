@@ -15,7 +15,7 @@
       fills up meanwhile can never make an old-cache page look like a current one.
 */
 const PREFIX = 'afkari-';
-const VERSION = 'afkari-v4';
+const VERSION = 'afkari-v5';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
