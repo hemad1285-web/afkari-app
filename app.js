@@ -119,6 +119,7 @@ async function attachFiles(ideaId,files){
   let n=0;
   for(const f of files){
     if(f.size>MAXF){toast('الملف '+f.name+' أكبر من 40 ميجا');continue;}
+    if(!f.size){toast('الملف '+(f.name||'بدون اسم')+' فاضي، مفيش حاجة اتخزنت');continue;}
     try{
       if(/^image\//.test(f.type)){
         let b;try{b=await imgToBlob(f);}catch(e){b=null;}
@@ -539,30 +540,102 @@ async function replaceAll(raw,why){
   if(!ok)await putMeta('preChange',null);
   return ok;
 }
-function badMediaPayload(m){
-  if(!m||typeof m.data!=='string'||!m.data)return true;
-  let bin;try{bin=atob(m.data);}catch(e){return true;}
-  const n=bin.length,at=(i)=>bin.charCodeAt(i),part=(a,b)=>bin.slice(a,b);
+/* Completeness: magic bytes and a successful atob() accept a file cut short mid-payload,
+   so the payload must also walk to the end of its own format. */
+function imgComplete(b){
+  const n=b.length,at=i=>b.charCodeAt(i),part=(a,z)=>b.slice(a,z);
+  if(at(0)===0xFF&&at(1)===0xD8&&at(2)===0xFF){
+    let p=2,sof=false,sos=false;
+    while(p+1<n){
+      if(at(p)!==0xFF)return false;
+      let m=at(p+1);
+      while(m===0xFF&&p+2<n){p++;m=at(p+1);}
+      if(m===0xD9)return sof&&sos;
+      if(m===0x01||(m>=0xD0&&m<=0xD7)){p+=2;continue;}
+      if(p+4>n)return false;
+      const len=(at(p+2)<<8)|at(p+3);
+      if(len<2||p+2+len>n)return false;
+      if(m>=0xC0&&m<=0xCF&&m!==0xC4&&m!==0xC8&&m!==0xCC)sof=true;
+      p+=2+len;
+      if(m!==0xDA)continue;
+      sos=true;
+      while(p+1<n&&!(at(p)===0xFF&&at(p+1)!==0x00&&at(p+1)!==0xFF&&!(at(p+1)>=0xD0&&at(p+1)<=0xD7)))p++;
+      if(p+1>=n)return false;
+    }
+    return false;
+  }
+  if(at(0)===0x89&&part(1,4)==='PNG'){
+    let p=8;
+    while(p+8<=n){
+      const len=((at(p)<<24)|(at(p+1)<<16)|(at(p+2)<<8)|at(p+3))>>>0;
+      if(len>0x7FFFFFFF||p+12+len>n)return false;
+      if(part(p+4,p+8)==='IEND')return len===0&&p+12===n;
+      p+=12+len;
+    }
+    return false;
+  }
+  if(part(0,3)==='GIF'){
+    if(n<13)return false;
+    let p=13;
+    if(at(10)&0x80)p+=3*(1<<((at(10)&7)+1));
+    const blocks=()=>{while(p<n){const s=at(p++);if(s===0)return true;if(p+s>n)return false;p+=s;}return false;};
+    while(p<n){
+      const c=at(p++);
+      if(c===0x3B)return p===n;
+      if(c===0x21){if(p>=n)return false;p++;if(!blocks())return false;continue;}
+      if(c===0x2C){
+        if(p+9>n)return false;
+        const f=at(p+8);p+=9;
+        if(f&0x80)p+=3*(1<<((f&7)+1));
+        if(p>=n)return false;p++;
+        if(!blocks())return false;continue;
+      }
+      return false;
+    }
+    return false;
+  }
+  if(part(0,4)==='RIFF'&&part(8,12)==='WEBP'){
+    if(n<12)return false;
+    return (((at(4)|(at(5)<<8)|(at(6)<<16)|(at(7)<<24))>>>0)+8)===n;
+  }
+  if(n>=12&&part(4,8)==='ftyp'){
+    let p=0,mdat=false;
+    while(p+8<=n){
+      let sz=((at(p)<<24)|(at(p+1)<<16)|(at(p+2)<<8)|at(p+3))>>>0;
+      if(sz===1){if(p+16>n)return false;sz=((at(p+8)<<24)|(at(p+9)<<16)|(at(p+10)<<8)|at(p+11))>>>0;}
+      else if(sz===0)sz=n-p;
+      if(sz<8||p+sz>n)return false;
+      if(part(p+4,p+8)==='mdat')mdat=true;
+      p+=sz;
+    }
+    return mdat&&p===n;
+  }
+  return false;
+}
+function mediaPayloadState(m){
+  if(!m||typeof m.data!=='string'||!m.data)return 'missing';
+  let bin;try{bin=atob(m.data);}catch(e){return 'damaged';}
+  const n=bin.length,at=(i)=>bin.charCodeAt(i),part=(a,z)=>bin.slice(a,z);
   const kind=m.kind;
   if(kind==='image'){
-    if(n<64)return true;
-    if(at(0)===0xFF&&at(1)===0xD8&&at(2)===0xFF)return false;
-    if(at(0)===0x89&&at(1)===0x50&&at(2)===0x4E&&at(3)===0x47)return false;
-    if(at(0)===0x47&&at(1)===0x49&&at(2)===0x46)return false;
-    if(at(0)===0x52&&at(1)===0x49&&at(2)===0x46&&at(3)===0x46&&n>=12&&part(8,12)==='WEBP')return false;
-    if(n>=12&&part(4,8)==='ftyp'&&['heic','heix','hevc','mif1','msf1','avif','avis'].indexOf(part(8,12))>=0)return false;
-    return true;
+    if(n<64)return 'damaged';
+    if(at(0)===0xFF&&at(1)===0xD8&&at(2)===0xFF)return imgComplete(bin)?'':'damaged';
+    if(at(0)===0x89&&at(1)===0x50&&at(2)===0x4E&&at(3)===0x47)return imgComplete(bin)?'':'damaged';
+    if(at(0)===0x47&&at(1)===0x49&&at(2)===0x46)return imgComplete(bin)?'':'damaged';
+    if(at(0)===0x52&&at(1)===0x49&&at(2)===0x46&&at(3)===0x46&&n>=12&&part(8,12)==='WEBP')return imgComplete(bin)?'':'damaged';
+    if(n>=12&&part(4,8)==='ftyp'&&['heic','heix','hevc','mif1','msf1','avif','avis'].indexOf(part(8,12))>=0)return imgComplete(bin)?'':'damaged';
+    return 'damaged';
   }
   if(kind==='audio'){
-    if(n<128)return true;
-    if(part(0,3)==='ID3')return false;
-    if(at(0)===0xFF&&(at(1)===0xFB||at(1)===0xF3||at(1)===0xF2||at(1)===0xFA||at(1)===0xF1||at(1)===0xF9))return false;
-    if(n>=12&&part(4,8)==='ftyp')return false;
-    if(part(0,4)==='OggS')return false;
-    if(n>=12&&part(0,4)==='RIFF'&&part(8,12)==='WAVE')return false;
-    return true;
+    if(n<128)return 'damaged';
+    if(part(0,3)==='ID3')return '';
+    if(at(0)===0xFF&&(at(1)===0xFB||at(1)===0xF3||at(1)===0xF2||at(1)===0xFA||at(1)===0xF1||at(1)===0xF9))return '';
+    if(n>=12&&part(4,8)==='ftyp')return '';
+    if(part(0,4)==='OggS')return '';
+    if(n>=12&&part(0,4)==='RIFF'&&part(8,12)==='WAVE')return '';
+    return 'damaged';
   }
-  return n<1;
+  return n<1?'missing':'';
 }
 async function doImport(file){
   let o;
@@ -577,9 +650,11 @@ async function doImport(file){
   const d=o.data,wmo=d.media_missing,wasMissing=(wmo&&Array.isArray(wmo.items))?wmo.items:[];
   const wm=wasMissing.slice(0,5).map(m=>(m&&(m.name||m.kind))||'مرفق').join('، ')+(wasMissing.length>5?' وغيرها':'');
   if(!await confirmSheet('استبدال البيانات','النسخة فيها '+d.ideas.length+' فكرة و'+d.media.length+' مرفق. هيتم استبدال كل بياناتك الحالية (وبيتحفظ نسخة قبل الاستبدال داخل التطبيق، تقدر تتراجع من "المزيد").'+(wasMissing.length?' ⚠ النسخة دي اتصدّرت ناقصة '+wasMissing.length+' مرفق ('+wm+') وقت التصدير: مش هتلاقيهم هنا.':''),'استبدال',true))return;
-  const raw={ideas:d.ideas,cats:d.cats,audit:d.audit,media:[],blobs:[]},badm=[];
-  for(const m of d.media){if(badMediaPayload(m)){badm.push(m);continue;}let bytes;try{bytes=unb64(m.data);}catch(e){badm.push(m);continue;}const mm=Object.assign({},m);delete mm.data;raw.media.push(mm);raw.blobs.push({id:m.id,blob:new Blob([bytes],{type:m.mime||'application/octet-stream'})});}
-  if(badm.length){const names=badm.slice(0,5).map(m=>(m.name||m.kind||'مرفق')).join('، ')+(badm.length>5?' وغيرها':'');return toast('الاستيراد اتوقف: '+badm.length+' مرفق في النسخة تالف ('+names+'). مفيش أي حاجة اتغيرت.');}
+  const raw={ideas:d.ideas,cats:d.cats,audit:d.audit,media:[],blobs:[]},badm=[],missm=[];
+  for(const m of d.media){const st=mediaPayloadState(m);if(st){(st==='missing'?missm:badm).push(m);continue;}let bytes;try{bytes=unb64(m.data);}catch(e){badm.push(m);continue;}const mm=Object.assign({},m);delete mm.data;raw.media.push(mm);raw.blobs.push({id:m.id,blob:new Blob([bytes],{type:m.mime||'application/octet-stream'})});}
+  const mlabel=m=>(m&&(m.name||m.kind)||'مرفق')+' ['+((m&&m.id)||'')+']',mlist=a=>a.slice(0,5).map(mlabel).join('، ')+(a.length>5?' وغيرها':'');
+  if(missm.length)return toast('الاستيراد اتوقف (AFKARI): '+missm.length+' مرفق في النسخة من غير بيانات. السجل: '+mlist(missm)+'. مفيش أي حاجة اتغيرت.');
+  if(badm.length)return toast('الاستيراد اتوقف (AFKARI): '+badm.length+' مرفق في النسخة تالف. السجل: '+mlist(badm)+'. مفيش أي حاجة اتغيرت.');
   if(!await replaceAll(raw,'import'))return toast('الاستيراد ماحصلش ومفيش أي حاجة اتغيرت — البيانات القديمة زي ما هي');
   await log('import',null,d.ideas.length+' فكرة');
   toast('تم الاستيراد'+(wasMissing.length?' — النسخة كانت ناقصة '+wasMissing.length+' مرفق':''));V.v='home';render();
