@@ -1,5 +1,5 @@
 /* AFKARI service worker
-   Version: afkari-v4 (2026-12-08) - app.js moves to backup format v2; version bumped so this worker refetches core.js and app.js into a fresh cache
+   Version: afkari-v6 (2026-12-09) - app.js carries the image-completeness fix; version bumped so this worker refetches core.js and app.js into a fresh cache
 
    Rules this file must keep:
    1) Cache names carry the "afkari-" prefix. This worker only reads, writes or deletes
@@ -15,7 +15,7 @@
       fills up meanwhile can never make an old-cache page look like a current one.
 */
 const PREFIX = 'afkari-';
-const VERSION = 'afkari-v5';
+const VERSION = 'afkari-v6';
 
 let SCOPE_URL;
 try { SCOPE_URL = new URL(self.registration.scope); }
