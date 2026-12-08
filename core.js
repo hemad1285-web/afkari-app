@@ -70,7 +70,7 @@ AC.validate=function(d){
   const cid=new Set(AC.allCats(x.cats).map(c=>c.id)),iid=new Set(x.ideas.map(i=>i.id));
   if(x.cats.some(c=>!c.name))return 'تصنيف غير صالح';
   if(x.ideas.some(i=>!AC.STATUS[i.status]||(i.cat&&!cid.has(i.cat))||typeof i.created!=='number'))return 'فكرة غير صالحة';
-  if(x.media.some(m=>!iid.has(m.ideaId)||!m.data||!['image','file','audio'].includes(m.kind)))return 'مرفق غير صالح';
+  if(x.media.some(m=>!iid.has(m.ideaId)||!['image','file','audio'].includes(m.kind)))return 'مرفق غير صالح';
   return null;
 };
 root.AC=AC;
