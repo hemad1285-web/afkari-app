@@ -413,7 +413,7 @@ function canonical(v){
   return '{'+k.map(x=>JSON.stringify(x)+':'+canonical(v[x])).join(',')+'}';
 }
 async function sha256Hex(text){const b=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(text));return Array.from(new Uint8Array(b)).map(x=>x.toString(16).padStart(2,'0')).join('');}
-function countsOf(d){const o={};Object.keys(d).forEach(k=>{o[k]=Array.isArray(d[k])?d[k].length:0;});return o;}
+function countsOf(d){const o={};Object.keys(d).forEach(k=>{if(Array.isArray(d[k]))o[k]=d[k].length;});return o;}
 function pwError(pw,pw2){
   if(typeof pw!=='string'||!pw)return 'اكتب كلمة سر للنسخة المشفرة.';
   if(pw!==pw.trim())return 'شيل المسافة من أول وآخر كلمة السر.';
@@ -496,36 +496,73 @@ async function snapshotRaw(){
 }
 async function snapshot(){
   const raw=await snapshotRaw(),bm=new Map(raw.blobs.map(b=>[b.id,b.blob]));
-  const media=[];
-  for(const m of raw.media){const bl=bm.get(m.id);if(!bl)continue;media.push(Object.assign({},m,{data:b64(new Uint8Array(await bl.arrayBuffer()))}));}
-  return {app:'AFKARI',version:1,exportedAt:Date.now(),data:{ideas:raw.ideas,cats:raw.cats,audit:raw.audit,media}};
+  const media=[],missing=[];
+  for(const m of raw.media){const bl=bm.get(m.id);if(!bl){missing.push({id:m.id,name:m.name||'',kind:m.kind||''});continue;}media.push(Object.assign({},m,{data:b64(new Uint8Array(await bl.arrayBuffer()))}));}
+  const data={ideas:raw.ideas,cats:raw.cats,audit:raw.audit,media};
+  if(missing.length)data.media_missing={count:missing.length,items:missing};
+  return {app:'AFKARI',version:1,exportedAt:Date.now(),data:data};
 }
 async function doExport(share){
   await flush();
+  const snap=await snapshot(),mm=snap.data.media_missing,missing=(mm&&Array.isArray(mm.items))?mm.items:[];
   let pw=await askExportPassword('');
   while(pw&&pw.err)pw=await askExportPassword(pw.err);
   if(!pw)return;
-  const snap=await snapshot();
+  if(missing.length){
+    const names=missing.slice(0,5).map(m=>(m.name||m.kind||'مرفق')).join('، ')+(missing.length>5?' وغيرها':'');
+    const go=await confirmSheet('النسخة ناقصة '+missing.length+' مرفق','ملفات '+missing.length+' مرفق من '+(snap.data.media.length+missing.length)+' مش موجودة على الجهاز ('+names+')، فالنسخة هتتصدّر من غيرهم، والملف نفسه هيسجّل إنه اتصدّر ناقص. باقي البيانات هتتصدّر كاملة.','تصدير بالباقي',true);
+    if(!go)return;
+  }
   const out=pw.pw?await buildEncrypted(snap,pw.pw):snap;
   const name='afkari-backup-'+AC.dk(Date.now())+(pw.pw?'-enc':'')+'.json';
   const blob=new Blob([JSON.stringify(out)],{type:'application/json'});
   const file=new File([blob],name,{type:'application/json'});
   if(share&&navigator.canShare&&navigator.canShare({files:[file]})){try{await navigator.share({files:[file]});}catch(e){return;}}
   else download(blob,name);
-  await putMeta('lastBackup',Date.now());toast('تم تجهيز النسخة');render();
+  await putMeta('lastBackup',Date.now());toast(missing.length?'تم تجهيز النسخة — ناقصة '+missing.length+' مرفق':'تم تجهيز النسخة');render();
 }
 async function replaceRaw(raw){
   const t=tx(STORES,'readwrite');
-  STORES.forEach(s=>t.objectStore(s).clear());
-  raw.ideas.forEach(o=>t.objectStore('ideas').put(o));raw.cats.forEach(o=>t.objectStore('cats').put(o));raw.audit.forEach(o=>t.objectStore('audit').put(o));
-  raw.media.forEach(o=>t.objectStore('media').put(o));raw.blobs.forEach(o=>t.objectStore('blobs').put(o));
-  await done(t);
+  try{
+    STORES.forEach(s=>t.objectStore(s).clear());
+    raw.ideas.forEach(o=>t.objectStore('ideas').put(o));raw.cats.forEach(o=>t.objectStore('cats').put(o));raw.audit.forEach(o=>t.objectStore('audit').put(o));
+    raw.media.forEach(o=>t.objectStore('media').put(o));raw.blobs.forEach(o=>t.objectStore('blobs').put(o));
+  }catch(e){try{t.abort();}catch(_){}await loadAll();return false;}
+  try{await done(t);}catch(e){await loadAll();return false;}
   URLS.forEach(u=>URL.revokeObjectURL(u));URLS.clear();
   await loadAll();
+  return true;
 }
 async function replaceAll(raw,why){
   const pre=await snapshotRaw();await putMeta('preChange',{why,at:Date.now(),snap:pre});
-  await replaceRaw(raw);CAP={id:null,title:'',text:'',cat:''};
+  const ok=await replaceRaw(raw);CAP={id:null,title:'',text:'',cat:''};
+  if(!ok)await putMeta('preChange',null);
+  return ok;
+}
+function badMediaPayload(m){
+  if(!m||typeof m.data!=='string'||!m.data)return true;
+  let bin;try{bin=atob(m.data);}catch(e){return true;}
+  const n=bin.length,at=(i)=>bin.charCodeAt(i),part=(a,b)=>bin.slice(a,b);
+  const kind=m.kind;
+  if(kind==='image'){
+    if(n<64)return true;
+    if(at(0)===0xFF&&at(1)===0xD8&&at(2)===0xFF)return false;
+    if(at(0)===0x89&&at(1)===0x50&&at(2)===0x4E&&at(3)===0x47)return false;
+    if(at(0)===0x47&&at(1)===0x49&&at(2)===0x46)return false;
+    if(at(0)===0x52&&at(1)===0x49&&at(2)===0x46&&at(3)===0x46&&n>=12&&part(8,12)==='WEBP')return false;
+    if(n>=12&&part(4,8)==='ftyp'&&['heic','heix','hevc','mif1','msf1','avif','avis'].indexOf(part(8,12))>=0)return false;
+    return true;
+  }
+  if(kind==='audio'){
+    if(n<128)return true;
+    if(part(0,3)==='ID3')return false;
+    if(at(0)===0xFF&&(at(1)===0xFB||at(1)===0xF3||at(1)===0xF2||at(1)===0xFA||at(1)===0xF1||at(1)===0xF9))return false;
+    if(n>=12&&part(4,8)==='ftyp')return false;
+    if(part(0,4)==='OggS')return false;
+    if(n>=12&&part(0,4)==='RIFF'&&part(8,12)==='WAVE')return false;
+    return true;
+  }
+  return n<1;
 }
 async function doImport(file){
   let o;
@@ -537,13 +574,15 @@ async function doImport(file){
   }
   const bad=AC.validate(o);
   if(bad)return toast('مرفوض: '+bad);
-  const d=o.data;
-  if(!await confirmSheet('استبدال البيانات','النسخة فيها '+d.ideas.length+' فكرة و'+d.media.length+' مرفق. هيتم استبدال كل بياناتك الحالية (وبيتحفظ نسخة قبل الاستبدال داخل التطبيق، تقدر تتراجع من "المزيد").','استبدال',true))return;
-  const raw={ideas:d.ideas,cats:d.cats,audit:d.audit,media:[],blobs:[]};
-  for(const m of d.media){const bytes=unb64(m.data),mm=Object.assign({},m);delete mm.data;raw.media.push(mm);raw.blobs.push({id:m.id,blob:new Blob([bytes],{type:m.mime||'application/octet-stream'})});}
-  await replaceAll(raw,'import');
+  const d=o.data,wmo=d.media_missing,wasMissing=(wmo&&Array.isArray(wmo.items))?wmo.items:[];
+  const wm=wasMissing.slice(0,5).map(m=>(m&&(m.name||m.kind))||'مرفق').join('، ')+(wasMissing.length>5?' وغيرها':'');
+  if(!await confirmSheet('استبدال البيانات','النسخة فيها '+d.ideas.length+' فكرة و'+d.media.length+' مرفق. هيتم استبدال كل بياناتك الحالية (وبيتحفظ نسخة قبل الاستبدال داخل التطبيق، تقدر تتراجع من "المزيد").'+(wasMissing.length?' ⚠ النسخة دي اتصدّرت ناقصة '+wasMissing.length+' مرفق ('+wm+') وقت التصدير: مش هتلاقيهم هنا.':''),'استبدال',true))return;
+  const raw={ideas:d.ideas,cats:d.cats,audit:d.audit,media:[],blobs:[]},badm=[];
+  for(const m of d.media){if(badMediaPayload(m)){badm.push(m);continue;}let bytes;try{bytes=unb64(m.data);}catch(e){badm.push(m);continue;}const mm=Object.assign({},m);delete mm.data;raw.media.push(mm);raw.blobs.push({id:m.id,blob:new Blob([bytes],{type:m.mime||'application/octet-stream'})});}
+  if(badm.length){const names=badm.slice(0,5).map(m=>(m.name||m.kind||'مرفق')).join('، ')+(badm.length>5?' وغيرها':'');return toast('الاستيراد اتوقف: '+badm.length+' مرفق في النسخة تالف ('+names+'). مفيش أي حاجة اتغيرت.');}
+  if(!await replaceAll(raw,'import'))return toast('الاستيراد ماحصلش ومفيش أي حاجة اتغيرت — البيانات القديمة زي ما هي');
   await log('import',null,d.ideas.length+' فكرة');
-  toast('تم الاستيراد');V.v='home';render();
+  toast('تم الاستيراد'+(wasMissing.length?' — النسخة كانت ناقصة '+wasMissing.length+' مرفق':''));V.v='home';render();
 }
 /* ---------- events ---------- */
 document.addEventListener('click',async e=>{
@@ -595,10 +634,12 @@ document.addEventListener('click',async e=>{
   if(a==='import'){$('#impfile').click();return;}
   if(a==='undo-import'){
     if(!await confirmSheet('التراجع','هيرجع كل شيء لحالته قبل آخر '+(META.preChange.why==='wipe'?'مسح':'استبدال')+'.','تراجع',true))return;
-    await replaceRaw(META.preChange.snap);await putMeta('preChange',null);toast('تم التراجع');V.v='home';render();return;}
+    if(!await replaceRaw(META.preChange.snap))return toast('التراجع ماحصلش ومفيش أي حاجة اتغيرت — النسخة المحفوظة لسه موجودة');
+    await putMeta('preChange',null);toast('تم التراجع');V.v='home';render();return;}
   if(a==='wipe'){
     if(await confirmSheet('مسح كل البيانات','هيتمسح كل شيء من الجهاز (الأفكار والمرفقات). هتتحفظ نسخة قبل المسح داخل التطبيق ويمكنك التراجع من "المزيد". خد نسخة احتياطية الأول لو مش متأكد.','مسح كل شيء',true)){
-      await replaceAll({ideas:[],cats:[],audit:[],media:[],blobs:[]},'wipe');toast('تم المسح');V.v='home';render();
+      if(!await replaceAll({ideas:[],cats:[],audit:[],media:[],blobs:[]},'wipe'))return toast('المسح ماحصلش ومفيش أي حاجة اتغيرت');
+      toast('تم المسح');V.v='home';render();
     }
   }
 });
